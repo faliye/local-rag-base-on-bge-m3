@@ -1,0 +1,13 @@
+{
+  "_comment": "示例金标集：用本仓库自身当语料。expect 是期望命中的 doc_id 子串（命中任一即算对）。换成你自己项目的问题和文件名。加用例前先读代码确认答案确实在期望文件里。",
+  "bge-m3-demo": [
+    {"q": "写操作为什么要排队顺序执行", "expect": ["src/writequeue.py"]},
+    {"q": "超长的单行文本是怎么切开的", "expect": ["src/chunking.py"]},
+    {"q": "向量是怎么存到磁盘上的", "expect": ["src/store.py"]},
+    {"q": "显存不够时批大小怎么自动调低", "expect": ["src/embedder.py", "src/config.py"]},
+    {"q": "交叉编码器精排在哪里实现", "expect": ["src/reranker.py"]},
+    {"q": "含口令的文件是怎么被挡在索引外的", "expect": ["scripts/index_project.py"]},
+    {"q": "给 agent 暴露了哪些 MCP 工具", "expect": ["src/mcp_server.py"]},
+    {"q": "模型文件从哪里下载", "expect": ["scripts/download_model.py"]}
+  ]
+}

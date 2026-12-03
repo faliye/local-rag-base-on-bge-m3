@@ -1,0 +1,19 @@
+# PyTorch 单独装（见 README）：cu121 轮子仍编译 sm_61(Pascal/GTX 1050)
+#   pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu121
+transformers==4.46.3
+tokenizers>=0.20,<0.21
+huggingface_hub>=0.26,<1.0
+numpy>=1.26,<2.2
+# fastapi 需 >=0.139：mcp 依赖的新 starlette 与 0.115 不兼容
+fastapi>=0.139,<0.150
+uvicorn[standard]==0.32.1
+mcp[cli]>=1.2.0
+pydantic>=2.9,<3
+requests>=2.31  # 客户端示例用
+# AST 切块（缺失时自动降级为正则）
+tree-sitter>=0.25
+tree-sitter-java>=0.23
+tree-sitter-typescript>=0.23
+tree-sitter-python>=0.25
+tree-sitter-bash>=0.25
+pytest>=8  # 测试用
