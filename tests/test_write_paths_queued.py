@@ -26,6 +26,10 @@ MUTATORS = {
     ("get_store", "delete"),
     ("get_store", "delete_tail"),
     ("get_store", "compact"),
+    # 只在 indexer.upsert 里调（upsert 本身已在名单里）
+    ("get_store", "update_coords"),
+    ("get_store", "clear_file_hash"),
+    ("get_store", "set_file_hash"),
 }
 # 对外入口文件：agent 和客户端能直接触达的两层
 ENTRY_FILES = ["src/server.py", "src/mcp_server.py"]

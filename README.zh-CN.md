@@ -50,7 +50,7 @@ python scripts/index_project.py --url http://127.0.0.1:11555 \
   --collection my-project-docs --root /path/to/repo/docs --ext .md
 ```
 
-同步是幂等的：内容没变按哈希跳过，改动的重新编码，删掉的文件从索引里清除（`--no-prune` 可关闭）。在 git 仓库里以 `git ls-files` 选文件，自动尊重 `.gitignore`。
+同步是幂等的：内容没变的文件按整文件哈希跳过，不切块、不数 token；改过的文件只重编码正文变了的块，行号、标题、metadata 照新值更新；删掉的文件从索引里清除（`--no-prune` 可关闭）。在 git 仓库里以 `git ls-files` 选文件，自动尊重 `.gitignore`。
 
 疑似含凭据的文件会被跳过。这只是基于规则的兜底，**不是保证**，索引前请自己确认内容。
 
@@ -66,7 +66,7 @@ python scripts/index_project.py --url http://127.0.0.1:11555 \
 }
 ```
 
-服务端设了 API Key 的话，加上 `"headers": { "X-API-Key": "your-key" }`。
+服务端设了 API Key 的话，加上 `"headers": { "X-API-Key": "your-key" }`。真实的 key 不要提交进仓库，可以用 Claude Code 的 `headersHelper` 从私有文件读取。
 
 MCP 工具：`list_collections`、`index_documents`、`search`、`get_document`、`delete_documents`、`embed_texts`、`store_status`。
 
@@ -80,9 +80,9 @@ $env:BGE_API_KEY = "换成一个足够长的随机串"
 .\start_server.ps1
 ```
 
-监听非回环地址而没有设 Key 时服务会拒绝启动，除非显式设 `BGE_ALLOW_NO_AUTH=1`。Key 对 REST 数据接口和 `/mcp` 生效，`/health` 与 `/docs` 不校验。传输是明文 HTTP，只在可信网络里用，不要暴露到公网。
+Key 先取 `BGE_API_KEY`，没设就读仓库根目录的 `.api-key`（已在 `.gitignore` 里）。设了 Key 之后**所有 HTTP 入口**都要带 `X-API-Key`：REST、`/health`、`/docs`、`/mcp`，以及单独启动的 `python -m src.mcp_server --http`。监听非回环地址而没有 Key 时服务会拒绝启动，除非显式设 `BGE_ALLOW_NO_AUTH=1`。传输是明文 HTTP，只在可信网络里用，不要暴露到公网。
 
-用计划任务启动时，请把这些变量设成用户环境变量。Windows 上还需要放行端口，并限制在本网段：
+计划任务不经过 `start_server.ps1`，请用 `.api-key` 提供 Key，并把 `BGE_HOST` 设成用户环境变量。注意 `install_autostart.ps1` 的就绪检查访问 `/health` 时不带 Key，设了 Key 后会报失败。Windows 上还需要放行端口，并限制在本网段：
 
 ```powershell
 New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
@@ -105,7 +105,8 @@ New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
 
 | 类型 | 首选 | 兜底 |
 |---|---|---|
-| Java / TS / TSX / JS / shell | tree-sitter AST | 正则 |
+| Java / TS / TSX / JS / shell / Rust | tree-sitter AST | 正则 |
+| WGSL | 顶层声明 | |
 | Python | 标准库 `ast` | tree-sitter，再到正则 |
 | Markdown | 标题层级 | |
 | SQL / YAML / properties | 结构边界 | |
@@ -124,7 +125,7 @@ New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
 | GET | `/collections` | 集合列表 |
 | GET | `/collections/{c}/doc_ids` | 文档 ID 列表 |
 | GET | `/collections/{c}/documents/{doc_id}` | 取整篇 |
-| DELETE | `/collections/{c}` | 删除 |
+| DELETE | `/collections/{c}` | 按 `doc_ids` 或 `doc_id_prefix` 删；删整个集合必须 `all=true` |
 | POST | `/embed`、`/v1/embeddings` | 只要向量 |
 | GET | `/health`、`/stats`、`/docs` | 状态与 Swagger |
 
@@ -132,7 +133,8 @@ New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
 
 - fp32 权重（2.3GB）装不下，只能用 fp16；与 fp32 的余弦相似度差在 0.001 以内。
 - **必须单进程**。两份模型会在 WDDM 下溢出到系统内存：不报显存不足，只是慢好几倍。
-- 前向与写入都串行化，并发请求排队，不会撑爆显存。
+- 前向与写入都串行化，并发请求排队，不会撑爆显存。检索查询优先于索引编码。
+- CPU 线程数有上限（`BGE_CPU_THREADS`），用来压低提交内存。
 - 检索是对常驻内存向量做暴力点积，十万级以内很快；再大就需要 ANN 索引。
 
 ## 配置
@@ -140,7 +142,9 @@ New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `BGE_HOST` / `BGE_PORT` | `127.0.0.1` / `11555` | 监听地址 |
-| `BGE_API_KEY` | 空 | 设了则要求 `X-API-Key` 请求头 |
+| `BGE_API_KEY` | 空 | 设了则要求 `X-API-Key` 请求头；没设读 `.api-key` |
+| `BGE_API_KEY_FILE` | `.api-key` | 上述文件的路径 |
+| `BGE_CPU_THREADS` | `2` | BLAS 与 torch 的 CPU 线程数，`0` 不限 |
 | `BGE_ALLOW_NO_AUTH` | 空 | 设 `1` 才允许无 Key 对外监听 |
 | `BGE_DEVICE` / `BGE_DTYPE` | `auto` / `fp16` | CPU 下回退 fp32 |
 | `BGE_MAX_LENGTH` | `512` | 单块最大 token |
@@ -152,11 +156,12 @@ New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
 ## 测试
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_chunking.py tests\test_config_chunking.py tests\test_secret_guard.py
+.\.venv\Scripts\python.exe -m pytest tests --ignore=tests\test_incremental.py
 
-# 下面需要服务在跑；用本仓库自身当示例语料
+# 下面需要一个在跑且未设 Key 的服务；用本仓库自身当示例语料
 .\.venv\Scripts\python.exe scripts\index_project.py --url http://127.0.0.1:11555 --collection bge-m3-demo --root . --ext .py
 .\.venv\Scripts\python.exe tests\run_eval.py      # hit@1 / hit@3 / MRR
+$env:BGE_LIVE_TESTS = "1"; .\.venv\Scripts\python.exe -m pytest tests\test_response_shape.py
 ```
 
 把 [tests/eval_cases.json](tests/eval_cases.json) 换成针对你自己项目的问题。任何影响检索的改动，先看分数再决定留不留。

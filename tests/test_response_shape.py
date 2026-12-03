@@ -8,6 +8,10 @@
 精简的同时有个必须守住的隐患：summary 从块里摘掉后，**rerank 仍然要用它**
 重建上下文，否则交叉编码器读到的是纯英文代码，中文查询彻底失去锚点 ——
 而且不报错，只是排序悄悄变差。这类"静默降级"必须由测试盯着。
+
+这一份要连真服务、真模型与示例 collection（bge-m3-demo），
+缺省跳过，不探活也不发请求；显式设 BGE_LIVE_TESTS=1 才跑，
+连哪台由 BGE_LIVE_URL 定（缺省本机 11555），key 照服务端同样的来路取。
 """
 from __future__ import annotations
 
@@ -21,30 +25,29 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-SERVICE = os.getenv("BGE_TEST_URL", "http://127.0.0.1:11555")
+LIVE = os.getenv("BGE_LIVE_TESTS") == "1"
+SERVICE = os.getenv("BGE_LIVE_URL", "http://127.0.0.1:11555")
 # 用本仓库自身当语料：
 #   python scripts/index_project.py --url http://127.0.0.1:11555 \
 #       --collection bge-m3-demo --root . --ext .py
 COLL = "bge-m3-demo"
 
-
-def _up() -> bool:
-    try:
-        with urllib.request.urlopen(SERVICE + "/collections", timeout=10) as r:
-            return any(c["collection"] == COLL for c in json.loads(r.read()))
-    except Exception:
-        return False
-
-
-pytestmark = pytest.mark.skipif(not _up(), reason="服务没起，或还没索引 bge-m3-demo")
+pytestmark = pytest.mark.skipif(
+    not LIVE,
+    reason="要连正在跑的服务与真实 collection，缺省不跑；设 BGE_LIVE_TESTS=1 才跑",
+)
 
 
 def search(**kw) -> dict:
+    from src import config
+
     body = {"collection": COLL, "top_k": 10, **kw}
     req = urllib.request.Request(
         SERVICE + "/search", data=json.dumps(body).encode(), method="POST"
     )
     req.add_header("Content-Type", "application/json")
+    if config.API_KEY:
+        req.add_header("X-API-Key", config.API_KEY)
     with urllib.request.urlopen(req, timeout=300) as r:
         return json.loads(r.read())
 

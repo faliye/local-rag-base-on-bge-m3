@@ -52,7 +52,7 @@ python scripts/index_project.py --url http://127.0.0.1:11555 \
   --collection my-project-docs --root /path/to/repo/docs --ext .md
 ```
 
-Syncing is idempotent: unchanged content is skipped by hash, changed content is re-encoded, and removed files are pruned (`--no-prune` disables that). Inside a git repository, files are selected with `git ls-files`, so `.gitignore` is respected.
+Syncing is idempotent: a file whose content is unchanged is skipped by its file hash without being chunked or tokenized; in a changed file only chunks whose text changed are re-encoded, while line numbers, headings and metadata are refreshed; removed files are pruned (`--no-prune` disables that). Inside a git repository, files are selected with `git ls-files`, so `.gitignore` is respected.
 
 Files that look like they contain credentials are skipped. This is a pattern-based safety net, **not a guarantee**: check what you index.
 
@@ -68,7 +68,7 @@ Files that look like they contain credentials are skipped. This is a pattern-bas
 }
 ```
 
-If the server has an API key, add `"headers": { "X-API-Key": "your-key" }`.
+If the server has an API key, add `"headers": { "X-API-Key": "your-key" }`. Do not commit a real key; Claude Code's `headersHelper` can read it from a private file instead.
 
 MCP tools: `list_collections`, `index_documents`, `search`, `get_document`, `delete_documents`, `embed_texts`, `store_status`.
 
@@ -82,9 +82,9 @@ $env:BGE_API_KEY = "use-a-long-random-string"
 .\start_server.ps1
 ```
 
-It refuses to listen on a non-loopback address without a key unless you set `BGE_ALLOW_NO_AUTH=1`. The key is required on REST data endpoints and on `/mcp`; `/health` and `/docs` stay open. Traffic is plain HTTP, so use it only on networks you trust, never on the public internet.
+The key comes from `BGE_API_KEY`, or else from a `.api-key` file in the repository root (git-ignored). When a key is set, **every HTTP entry point** requires `X-API-Key`: REST, `/health`, `/docs`, `/mcp` and the standalone `python -m src.mcp_server --http`. The server refuses to listen on a non-loopback address without a key unless you set `BGE_ALLOW_NO_AUTH=1`. Traffic is plain HTTP, so use it only on networks you trust, never on the public internet.
 
-For the scheduled task, set these variables as user environment variables. On Windows, also allow the port, limited to your subnet:
+The scheduled task does not go through `start_server.ps1`, so give it the key through `.api-key` and set `BGE_HOST` as a user environment variable. Note that the readiness check in `install_autostart.ps1` calls `/health` without a key, so it reports a failure when a key is set. On Windows, also allow the port, limited to your subnet:
 
 ```powershell
 New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
@@ -107,7 +107,8 @@ Narrow a search with `collection`, then `doc_id_prefix`, then `where`. Hits carr
 
 | Type | Strategy | Fallback |
 |---|---|---|
-| Java / TS / TSX / JS / shell | tree-sitter AST | regex |
+| Java / TS / TSX / JS / shell / Rust | tree-sitter AST | regex |
+| WGSL | top-level declarations | |
 | Python | standard `ast` | tree-sitter, then regex |
 | Markdown | heading hierarchy | |
 | SQL / YAML / properties | structural boundaries | |
@@ -126,7 +127,7 @@ Lessons learned: very long single lines must be split inside the line; do not me
 | GET | `/collections` | list collections |
 | GET | `/collections/{c}/doc_ids` | list document IDs |
 | GET | `/collections/{c}/documents/{doc_id}` | fetch a whole document |
-| DELETE | `/collections/{c}` | delete |
+| DELETE | `/collections/{c}` | delete by `doc_ids` or `doc_id_prefix`; the whole collection only with `all=true` |
 | POST | `/embed`, `/v1/embeddings` | vectors only |
 | GET | `/health`, `/stats`, `/docs` | status and Swagger |
 
@@ -134,7 +135,8 @@ Lessons learned: very long single lines must be split inside the line; do not me
 
 - fp32 weights (2.3 GB) do not fit, so fp16 is required. Cosine difference from fp32 was within 0.001.
 - Run a **single process**. Two copies of the model spill into system memory under WDDM: no out-of-memory error, just several times slower.
-- Forward passes and writes are serialized, so concurrent requests queue instead of exhausting memory.
+- Forward passes and writes are serialized, so concurrent requests queue instead of exhausting memory. Search queries get priority over indexing.
+- CPU threads are capped (`BGE_CPU_THREADS`) to keep committed memory low.
 - Search is a brute-force dot product over vectors kept in RAM. It is fast up to around 100k vectors; beyond that you want an ANN index.
 
 ## Configuration
@@ -142,7 +144,9 @@ Lessons learned: very long single lines must be split inside the line; do not me
 | Variable | Default | Meaning |
 |---|---|---|
 | `BGE_HOST` / `BGE_PORT` | `127.0.0.1` / `11555` | listen address |
-| `BGE_API_KEY` | empty | required `X-API-Key` header |
+| `BGE_API_KEY` | empty | required `X-API-Key` header; falls back to `.api-key` |
+| `BGE_API_KEY_FILE` | `.api-key` | location of that file |
+| `BGE_CPU_THREADS` | `2` | BLAS and torch CPU threads, `0` for no limit |
 | `BGE_ALLOW_NO_AUTH` | empty | `1` allows non-loopback without a key |
 | `BGE_DEVICE` / `BGE_DTYPE` | `auto` / `fp16` | `cpu` falls back to fp32 |
 | `BGE_MAX_LENGTH` | `512` | max tokens per chunk |
@@ -154,11 +158,12 @@ Lessons learned: very long single lines must be split inside the line; do not me
 ## Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_chunking.py tests\test_config_chunking.py tests\test_secret_guard.py
+.\.venv\Scripts\python.exe -m pytest tests --ignore=tests\test_incremental.py
 
-# These need a running server; use this repository as the demo corpus
+# The rest needs a running server without a key; use this repository as the demo corpus
 .\.venv\Scripts\python.exe scripts\index_project.py --url http://127.0.0.1:11555 --collection bge-m3-demo --root . --ext .py
 .\.venv\Scripts\python.exe tests\run_eval.py      # hit@1 / hit@3 / MRR
+$env:BGE_LIVE_TESTS = "1"; .\.venv\Scripts\python.exe -m pytest tests\test_response_shape.py
 ```
 
 Replace [tests/eval_cases.json](tests/eval_cases.json) with questions about your own project, and measure every retrieval change before keeping it.

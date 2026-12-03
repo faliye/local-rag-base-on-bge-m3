@@ -16,4 +16,6 @@ tree-sitter-java>=0.23
 tree-sitter-typescript>=0.23
 tree-sitter-python>=0.25
 tree-sitter-bash>=0.25
+# .rs 的语法切块；语法 ABI 15，与 venv 里的 tree-sitter 0.26.0 配过
+tree-sitter-rust==0.24.2
 pytest>=8  # 测试用

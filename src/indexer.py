@@ -1,18 +1,21 @@
 """业务层：把 embedder 和 store 粘起来。MCP 与 REST 共用这一层，逻辑只写一遍。"""
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
-from collections import defaultdict
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
 
+from . import chunking as _chunking
 from . import config
-from .chunking import Chunk, chunk_file, file_summary
+from .chunking import Chunk, _lines, chunk_file, file_summary
 from .embedder import get_embedder
-from .store import get_store
+from .store import check_where_keys, get_store
 
 
 _DOC_LOCKS: dict[tuple[str, str], threading.Lock] = {}
@@ -55,17 +58,118 @@ def upsert(
     """documents: [{doc_id, text, metadata?}]
 
     doc_id 相同即覆盖（先删旧块再写），所以同一份资料反复入库不会重复。
-    content_hash 未变的块直接跳过，不重新编码。
+    三层跳过：
+    - 整个文件（正文、metadata、切块口径）没变：不切块、不数 token，整份跳过；
+    - 文件变了、某块编码文本没变：不重编码，但行号、heading、metadata 照新值写回；
+    - 其余的块重新编码。
+    文档变成空白（切出 0 块）时删光它的旧块。
     """
     store = get_store()
     t0 = time.perf_counter()
+    max_length = get_embedder().max_length
 
+    ids = [d["doc_id"] for d in documents]
+    # 同一批里重复出现的 doc_id 不走整文件跳过，也不记整文件哈希
+    dup = {d for d in ids if ids.count(d) > 1} if len(set(ids)) != len(ids) else set()
+    hashes = {
+        d["doc_id"]: file_hash(d, chunk, max_length)
+        for d in documents
+        if d["doc_id"] not in dup
+    }
+
+    with _lock_docs(collection, ids):
+        unchanged = store.unchanged_docs(collection, hashes)
+        work = [d for d in documents if d["doc_id"] not in unchanged]
+        work_ids = list(dict.fromkeys(d["doc_id"] for d in work))
+        if work_ids:
+            store.clear_file_hash(collection, work_ids)
+        items = _chunk_documents(work, chunk)
+        if items:
+            items = fit_to_token_limit(items)
+        # 必须在 token 切分**之后**重算：切分会让块数变多，用切分前的计数做尾块清理
+        # 会把刚写进去的新块又删掉（实测丢了 205 块）。
+        # 切出 0 块的文档也要在这里（计 0），下面的 delete_tail 才会删光它的旧块。
+        piece_counts = {d: 0 for d in work_ids}
+        for it in items:
+            piece_counts[it["doc_id"]] += 1
+
+        todo, skipped = store.plan_upsert(collection, items) if items else ([], [])
+        if todo:
+            emb = get_embedder()
+            out = emb.encode(
+                [t.get("embed_text") or t["text"] for t in todo],
+                return_dense=True,
+                return_sparse=with_sparse,
+            )
+            store.upsert(
+                collection,
+                todo,
+                np.array(out["dense"], dtype=np.float16),
+                out.get("sparse"),
+            )
+        # 正文没变的块只是不重编码：坐标、heading、metadata 照新值写回
+        coords_updated = store.update_coords(skipped) if skipped else 0
+        # 竞态窗口延迟注入：默认 0，只有压测时才打开（见 config.RACE_DELAY_MS）
+        if config.RACE_DELAY_MS:
+            time.sleep(config.RACE_DELAY_MS / 1000)
+        # 写完再清尾块：这样 content_hash 未变的块仍能命中跳过
+        removed = sum(
+            store.delete_tail(collection, doc_id, n)
+            for doc_id, n in piece_counts.items()
+        )
+        # 整份处理完才记整文件哈希；中途出错的文档哈希是空的，下次照常重切
+        store.set_file_hash(collection, {d: hashes[d] for d in work_ids if d in hashes})
+        for d in work_ids:
+            _SUMMARY_CACHE.pop((collection, d), None)
+    n_unchanged = sum(unchanged.values())
+    return {
+        "collection": collection,
+        "documents": len(documents),
+        "chunks": len(items) + n_unchanged,
+        "upserted": len(todo),
+        "skipped": len(skipped) + n_unchanged,
+        "unchanged_docs": len(unchanged),
+        "coords_updated": coords_updated,
+        "stale_removed": removed,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+    }
+
+
+# 切块口径指纹：切块（chunking.py）、token 二次切分与 embed_text 的拼法（本文件）
+# 改了任何一处，所有文件的整文件哈希都变，下一次同步每个文件都重切一遍；
+# 编码文本没变的块照内容哈希复用向量，不重编码。
+_CHUNKER_FINGERPRINT = hashlib.sha256(
+    Path(_chunking.__file__).read_bytes() + b"\0" + Path(__file__).read_bytes()
+).hexdigest()
+
+
+def file_hash(doc: dict, chunk: bool, max_length: int) -> str:
+    """整文件哈希：正文、调用方给的 metadata、切不切块、token 上限与切块口径。
+
+    这几样都没变，切出来的块（正文、坐标、heading、metadata）就一样，可以整份跳过。
+    """
+    h = hashlib.sha256()
+    for part in (
+        _CHUNKER_FINGERPRINT,
+        str(max_length),
+        "chunk" if chunk else "whole",
+        json.dumps(doc.get("metadata") or {}, ensure_ascii=False, sort_keys=True),
+        doc["text"],
+    ):
+        h.update(part.encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()[:32]
+
+
+def _chunk_documents(documents: Sequence[dict], chunk: bool) -> list[dict]:
     items: list[dict] = []
     for doc in documents:
-        if chunk:
+        if not doc["text"].strip():
+            pieces = []  # 空白文档切出 0 块，旧块由调用方的 delete_tail 删光
+        elif chunk:
             pieces = chunk_file(doc["text"], doc["doc_id"])
         else:
-            n = len(doc["text"].splitlines())
+            n = len(_lines(doc["text"]))  # 与切块同一口径：只按 \n 数行
             pieces = [Chunk(doc["text"], 1, max(1, n))]
         # 文件级上下文：路径 + 头部注释。让每一块都知道自己属于哪个文件、这文件干什么，
         # 中文注释因此对全文件的块都可见（跨语言查询的锚点）。
@@ -91,49 +195,7 @@ def upsert(
                     else (doc.get("metadata") or {}),
                 }
             )
-
-    if not items:
-        return {"upserted": 0, "skipped": 0, "chunks": 0, "elapsed_ms": 0.0}
-
-    with _lock_docs(collection, [d["doc_id"] for d in documents]):
-        items = fit_to_token_limit(items)
-        # 必须在 token 切分**之后**重算：切分会让块数变多，用切分前的计数做尾块清理
-        # 会把刚写进去的新块又删掉（实测丢了 205 块）
-        piece_counts = defaultdict(int)
-        for it in items:
-            piece_counts[it["doc_id"]] += 1
-
-        todo, skipped = store.plan_upsert(collection, items)
-        if todo:
-            emb = get_embedder()
-            out = emb.encode(
-                [t.get("embed_text") or t["text"] for t in todo],
-                return_dense=True,
-                return_sparse=with_sparse,
-            )
-            store.upsert(
-                collection,
-                todo,
-                np.array(out["dense"], dtype=np.float16),
-                out.get("sparse"),
-            )
-        # 竞态窗口延迟注入：默认 0，只有压测时才打开（见 config.RACE_DELAY_MS）
-        if config.RACE_DELAY_MS:
-            time.sleep(config.RACE_DELAY_MS / 1000)
-        # 写完再清尾块：这样 content_hash 未变的块仍能命中跳过
-        removed = sum(
-            store.delete_tail(collection, doc_id, n)
-            for doc_id, n in piece_counts.items()
-        )
-    return {
-        "collection": collection,
-        "documents": len(documents),
-        "chunks": len(items),
-        "upserted": len(todo),
-        "skipped": len(skipped),
-        "stale_removed": removed,
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
-    }
+    return items
 
 
 def fit_to_token_limit(items: list[dict]) -> list[dict]:
@@ -184,9 +246,11 @@ def _split_text_by_tokens(
     """在行边界处切，返回 (文本, 起始行, 结束行)，行号**精确**不做估算。
 
     只有"单行本身就超预算"时才在行内切，此时各片段共享同一行号 ——
-    那是行级坐标的固有精度，不是估算误差。
+    那是行级坐标的固有精度，不是估算误差。行内切点不切开字素，优先落在标点后。
     """
-    lines = text.splitlines() or [text]
+    from .chunking import _lines, hard_cut
+
+    lines = _lines(text) or [text]
     out: list[tuple[str, int, int]] = []
     buf: list[str] = []
     buf_start = first_line  # 当前缓冲区第一行的绝对行号
@@ -197,9 +261,11 @@ def _split_text_by_tokens(
             out.append(("\n".join(buf), buf_start, lineno - 1))
             buf, buf_start = [], lineno
         buf.append(line)
-        # 单行超预算：按字符对半切，所有片段行号都是这一行
+        # 单行超预算：在一半附近切，所有片段行号都是这一行
         while len(buf) == 1 and n_tokens(buf[0]) > budget:
-            half = max(1, len(buf[0]) // 2)
+            half = hard_cut(buf[0], max(1, len(buf[0]) // 2))
+            if half >= len(buf[0]):
+                break  # 整行是一个字素，切不开
             out.append((buf[0][:half], lineno, lineno))
             buf = [buf[0][half:]]
             buf_start = lineno
@@ -226,9 +292,11 @@ def search(
     rerank_top_n = rerank_top_n or config.RERANK_TOP_N
     head_weight = config.HEAD_WEIGHT if head_weight is None else head_weight
     path_weight = config.PATH_WEIGHT if path_weight is None else path_weight
+    # 键不合规的 where 在编码之前就拒，不白占一次模型锁
+    check_where_keys(where)
     t0 = time.perf_counter()
     emb = get_embedder()
-    out = emb.encode([query], return_dense=True, return_sparse=hybrid)
+    out = emb.encode([query], return_dense=True, return_sparse=hybrid, query=True)
     # 开 rerank 时先多召回一些，再交给交叉编码器精排
     recall_k = max(top_k, rerank_top_n) if rerank else top_k
     hits = get_store().search(

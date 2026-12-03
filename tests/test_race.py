@@ -9,11 +9,9 @@
 """
 from __future__ import annotations
 
-import json
 import sys
 import threading
 import time
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -262,83 +260,59 @@ def test_rev_protection_survives_a_backward_clock_jump(env, monkeypatch):
     assert chunks_of(store, coll, "old.py"), "自己名单里的文件不该被删"
 
 
-SERVICE = "http://127.0.0.1:11555"
-
-
-def _service_up() -> bool:
-    try:
-        urllib.request.urlopen(SERVICE + "/health", timeout=3).read()
-        return True
-    except Exception:
-        return False
-
-
-def _post(path: str, payload: dict) -> dict:
-    req = urllib.request.Request(
-        SERVICE + path, data=json.dumps(payload).encode(), method="POST"
-    )
-    req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, timeout=300) as r:
-        return json.loads(r.read())
-
-
-@pytest.mark.skipif(not _service_up(), reason="服务没起，跳过跨机器令牌测试")
-def test_sync_token_protects_regardless_of_client_clock():
+def test_sync_token_protects_regardless_of_client_clock(tmp_path, monkeypatch):
     """并发保护必须只依赖服务端时钟，客户端时钟准不准都不影响正确性。
 
     原来 prune 的保护线取自**客户端**时钟，而被比较的 updated_at 出自**服务端**时钟。
     两台机器实测有 0.6~1s 偏移，方向纯属运气：客户端一旦偏快，
     别的会话在同步期间新建的文件就会被误删（自启动的 Windows 机没有 NTP 保证）。
 
-    修法是令牌由服务端签发。这里走真实 HTTP 验证语义：
+    修法是令牌由服务端签发。这里走 REST 接口验证语义：
     令牌之后写入的文档，即使不在 keep 名单里，也不能被删。
+    用进程内的 TestClient 与桩 store、桩 embedder，不连正在跑的服务
+    （原来这条对生产的 _token_test 发 DELETE、index、prune）。
     """
+    from fastapi.testclient import TestClient
+
+    from service_stubs import install_stubs, server
+
+    install_stubs(monkeypatch, tmp_path)
+    client = TestClient(server.app)
     coll = "_token_test"
-    try:
-        urllib.request.urlopen(
-            urllib.request.Request(f"{SERVICE}/collections/{coll}", method="DELETE"),
-            timeout=60,
-        )
-    except Exception:
-        pass
+
+    def post(path: str, payload: dict) -> dict:
+        r = client.post(path, json=payload)
+        assert r.status_code == 200, f"{path} 回 {r.status_code}：{r.text[:200]}"
+        return r.json()
+
+    def doc_ids() -> list[str]:
+        return client.get(f"/collections/{coll}/doc_ids").json()
 
     # 1) 会话 A 扫描前取令牌（服务端签发）
-    with urllib.request.urlopen(SERVICE + "/sync/token", timeout=30) as r:
-        tok = json.loads(r.read())
+    tok = client.get("/sync/token").json()
     assert tok.get("issued_by") == "server", "令牌必须由服务端签发"
     token = tok["token"]
 
     # 2) A 还在慢慢索引期间，会话 B 新建并索引了 new.py
     time.sleep(0.05)
-    _post("/index", {"collection": coll,
-                     "documents": [{"doc_id": "new.py", "text": make_doc(2, "NEW")}]})
+    post("/index", {"collection": coll,
+                    "documents": [{"doc_id": "new.py", "text": make_doc(2, "NEW")}]})
 
     # 3) A 收尾 prune，keep 名单里没有 new.py（A 扫描时它还不存在）
-    out = _post("/prune", {"collection": coll, "doc_ids": ["old.py"],
-                           "suffixes": [".py"], "updated_before": token})
+    out = post("/prune", {"collection": coll, "doc_ids": ["old.py"],
+                          "suffixes": [".py"], "updated_before": token})
     assert "clock_warning" not in out, f"服务端签发的令牌不该触发时钟告警：{out}"
-
-    ids = json.loads(
-        urllib.request.urlopen(
-            f"{SERVICE}/collections/{coll}/doc_ids", timeout=60
-        ).read()
-    )
-    assert "new.py" in ids, (
+    assert "new.py" in doc_ids(), (
         "令牌之后写入的文件被 prune 删掉了 —— 并发保护失效"
     )
 
     # 4) 反向：用"现在"当保护线，new.py 已是过去时，必须能被正常清理
     #    （保护不能强到让 prune 本身失效）
-    with urllib.request.urlopen(SERVICE + "/sync/token", timeout=30) as r:
-        later = json.loads(r.read())["token"]
-    _post("/prune", {"collection": coll, "doc_ids": ["old.py"],
-                     "suffixes": [".py"], "updated_before": later})
-    ids2 = json.loads(
-        urllib.request.urlopen(
-            f"{SERVICE}/collections/{coll}/doc_ids", timeout=60
-        ).read()
-    )
-    assert "new.py" not in ids2, "仓库里已不存在的文件没被清掉，prune 失效了"
+    time.sleep(0.05)
+    later = client.get("/sync/token").json()["token"]
+    post("/prune", {"collection": coll, "doc_ids": ["old.py"],
+                    "suffixes": [".py"], "updated_before": later})
+    assert "new.py" not in doc_ids(), "仓库里已不存在的文件没被清掉，prune 失效了"
 
 
 def test_search_is_not_corrupted_by_concurrent_compact(env):

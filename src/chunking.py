@@ -12,9 +12,13 @@ agent 拿坐标去读原文即可，跨主机也只传坐标不传内容。
 """
 from __future__ import annotations
 
+import logging
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
 
 # 一块的目标字符数。CJK 下 800 字符约 500~700 token，贴近 max_length=512
 TARGET = 800
@@ -22,7 +26,43 @@ TARGET = 800
 MIN_CHARS = 80
 
 MD_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
-CODE_FENCE = re.compile(r"^\s*```")
+# 围栏用 ``` 或 ~~~ 开，只由同一种字符、不短于开头的那一行关上（CommonMark）
+CODE_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _lines(text: str) -> list[str]:
+    """按 `\\n` 切行，与编辑器、ast、tree-sitter 的行号同一口径。
+
+    `str.splitlines()` 还会在 `\\x0c`、`\\u2028` 这些字符处断行，行号就和编辑器错开。
+    末尾的 `\\n` 不另算一行；CRLF 行尾的 `\\r` 去掉。
+    """
+    lines = text.split("\n")
+    if lines and lines[-1] == "" and len(lines) > 1:
+        lines.pop()
+    elif lines == [""]:
+        return []
+    return [l[:-1] if l.endswith("\r") else l for l in lines]
+
+
+class _FenceTracker:
+    """逐行喂进来，答这一行之后是不是在代码围栏里。"""
+
+    def __init__(self) -> None:
+        self.marker = ""
+
+    def feed(self, line: str) -> bool:
+        m = CODE_FENCE.match(line)
+        if m:
+            run = m.group(1)
+            if not self.marker:
+                self.marker = run
+            elif run[0] == self.marker[0] and len(run) >= len(self.marker) and not line[m.end():].strip():
+                self.marker = ""
+        return bool(self.marker)
+
+    @property
+    def inside(self) -> bool:
+        return bool(self.marker)
 
 # 顶层符号：Java 类型/方法、TS/TSX 导出与声明
 JAVA_SYMBOL = re.compile(
@@ -59,7 +99,21 @@ class Chunk:
     extra: dict = field(default_factory=dict)
 
 
-_DOC_LINE = re.compile(r"^\s*(?:/\*+|\*+/?|//+|#+|\"\"\"|''')\s?")
+# Rust 的 `//!`、`/*!` 与 `///`、`/**` 都是文档注释，正文不带 `!`
+_DOC_LINE = re.compile(r"^\s*(?:/\*+!?|\*+/?|//+!?|#+|\"\"\"|''')\s?")
+# 摘要不收、也不让摘要到此为止的序言行：属性、shebang、模块声明与导入、JS 的指令串
+_SUMMARY_PREAMBLE = re.compile(
+    r"^(?:#!|#\[|@|package\s|import\s|from\s|(?:pub(?:\s*\([^)]*\))?\s+)?(?:use|mod)\s|extern\s+crate\s"
+    r"|['\"]use [\w ]+['\"];?$)"
+)
+# 带花括号的 `mod x {` 是代码，不是模块声明
+_INLINE_MODULE = re.compile(r"^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+# 摘要最多看这么多行；导入再多也走得过去，碰到代码就停
+_SUMMARY_SCAN_LINES = 2000
+
+
+def _bracket_balance(s: str) -> int:
+    return sum(s.count(c) for c in "([{") - sum(s.count(c) for c in ")]}")
 
 
 def file_summary(text: str, path: str, limit: int = 220) -> str:
@@ -74,16 +128,20 @@ def file_summary(text: str, path: str, limit: int = 220) -> str:
     if ext in ("md", "markdown", "mdx"):
         return ""  # markdown 有标题路径，不需要
 
-    lines, out = text.splitlines()[:60], []
+    lines, out = _lines(text.lstrip("\ufeff"))[:_SUMMARY_SCAN_LINES], []
+    # 跨行的序言（`use a::{`、`from x import (`、`#![allow(`）还没关上的括号数
+    open_brackets = 0
     for line in lines:
         s = line.strip()
+        if open_brackets > 0:
+            open_brackets += _bracket_balance(s)
+            continue
         if not s:
             if out:
                 break  # 注释块结束
             continue
-        if s.startswith("#!"):
-            continue  # shebang 不是说明
-        if s.startswith(("package ", "import ", "from ", "use ", "@")):
+        if _SUMMARY_PREAMBLE.match(s) and not _INLINE_MODULE.match(s):
+            open_brackets = max(0, _bracket_balance(s))
             continue
         if _DOC_LINE.match(s):
             body = _DOC_LINE.sub("", s).strip().rstrip("\"'*/ ")
@@ -106,9 +164,14 @@ def chunk_file(text: str, path: str) -> list[Chunk]:
     if ext in AST_EXTS:
         marks = ast_marks(text, ext)
         if marks is not None:
-            return _chunk_by_marks(text, marks)
+            # Rust 的起点已在语法树上吃进了文档注释与属性，不再按行往上爬
+            return _chunk_by_marks(text, marks, climb=ext != "rs", keep_header=ext == "rs")
 
     # 语法树不可用时的兜底
+    if ext == "rs":
+        return chunk_rust_regex(text)
+    if ext == "wgsl":
+        return chunk_wgsl(text)
     if ext in ("java", "kt"):
         return chunk_code(text, JAVA_SYMBOL, JAVA_METHOD)
     if ext in ("ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"):
@@ -130,21 +193,20 @@ def chunk_file(text: str, path: str) -> list[Chunk]:
 # ---------- markdown ----------
 
 def chunk_markdown(text: str) -> list[Chunk]:
-    lines = text.splitlines()
+    lines = _lines(text)
     sections: list[tuple[list[str], int, str]] = []  # (行, 起始行号, 标题路径)
     stack: list[str] = []  # 各级标题，index = level-1
     cur: list[str] = []
     cur_start = 1
     cur_heading = ""
-    in_fence = False
+    fence = _FenceTracker()
 
     def flush() -> None:
         if any(l.strip() for l in cur):
             sections.append((list(cur), cur_start, cur_heading))
 
     for i, line in enumerate(lines, 1):
-        if CODE_FENCE.match(line):
-            in_fence = not in_fence
+        in_fence = fence.feed(line)
         m = None if in_fence else MD_HEADING.match(line)
         if m:
             flush()
@@ -178,7 +240,7 @@ _TS_CACHE: dict[str, Any] = {}
 # 项目里实际用到的六类文件：java / python / javascript(含 ts,tsx) / shell / bash / md
 # md 走标题切块，其余五类走语法树，各自有正则兜底。
 AST_EXTS = {"java", "ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs",
-            "py", "pyi", "sh", "bash"}
+            "py", "pyi", "sh", "bash", "rs"}
 
 # 会被切成独立块的节点类型（含 python 的 def/class 和 shell 的函数）
 _DECL_NODES = {
@@ -225,7 +287,12 @@ def _load_language(ext: str):
             import tree_sitter_bash
 
             lang = Language(tree_sitter_bash.language())
-    except Exception:  # noqa: BLE001 —— 缺包/版本不匹配都退回正则，不该让索引挂掉
+        elif ext == "rs":
+            import tree_sitter_rust
+
+            lang = Language(tree_sitter_rust.language())
+    except Exception as exc:  # noqa: BLE001 —— 缺包/版本不匹配都退回正则，不该让索引挂掉
+        _LOG.warning("tree-sitter 语法 .%s 加载失败，这类文件退回正则切块：%r", ext, exc)
         lang = None
     _TS_CACHE[ext] = lang
     return lang
@@ -273,10 +340,15 @@ def ast_marks(text: str, ext: str) -> list[tuple[int, str]] | None:
 
         src = text.encode("utf-8")
         tree = Parser(lang).parse(src)
-        if tree.root_node.has_error:
-            return None  # 语法有错时边界不可信，退回正则
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning("tree-sitter 解析 .%s 出错，这一份退回正则切块：%r", ext, exc)
         return None
+    if ext == "rs":
+        # Rust 的错误节点多在宏的记号树里（verus! 这类），条目边界照样可信；
+        # 条目那一层出了错才退回正则
+        return rust_marks(tree, src)
+    if tree.root_node.has_error:
+        return None  # 语法有错时边界不可信，退回正则
 
     marks: list[tuple[int, str]] = []
 
@@ -308,16 +380,19 @@ def ast_marks(text: str, ext: str) -> list[tuple[int, str]] | None:
     return sorted(set(marks)) or None
 
 
-def _chunk_by_marks(text: str, marks: list[tuple[int, str]]) -> list[Chunk]:
-    """按符号起始行切片；文件头若是纯 import 就丢掉。"""
-    lines = text.splitlines()
-    marks = [(_climb_decorations(lines, ln), nm) for ln, nm in marks]
+def _chunk_by_marks(
+    text: str, marks: list[tuple[int, str]], climb: bool = True, keep_header: bool = False
+) -> list[Chunk]:
+    """按符号起始行切片；文件头若是纯 import 就丢掉（keep_header 时只要不全是空行就留）。"""
+    lines = _lines(text)
+    if climb:
+        marks = [(_climb_decorations(lines, ln), nm) for ln, nm in marks]
     marks = sorted(set(marks))
 
     blocks: list[Chunk] = []
     if marks[0][0] > 1:
         head = lines[: marks[0][0] - 1]
-        if any(l.strip() for l in head) and not _is_import_block(head):
+        if any(l.strip() for l in head) and (keep_header or not _is_import_block(head)):
             blocks.extend(_split_oversized(head, 1, "(file header)"))
 
     for i, (start, name) in enumerate(marks):
@@ -339,7 +414,7 @@ def _pack_to_target(chunks: list[Chunk]) -> list[Chunk]:
     for c in chunks:
         if out and len(out[-1].text) + len(c.text) + 1 <= TARGET:
             prev = out[-1]
-            prev.text += "\n" + c.text
+            prev.text += _joint(prev, c) + c.text
             prev.line_end = c.line_end
             prev.heading = _join_headings(prev.heading, c.heading)
             continue
@@ -353,6 +428,8 @@ def _join_headings(a: str, b: str) -> str:
         return a
     if not a:
         return b
+    if "::" in a or "::" in b:
+        return _join_rust_headings(a, b)
     # 重复的名字白占额度：SQL 迁移里同一张表会被连续 UPDATE 好几次，
     # Java 里重载方法同名，都会把后面的符号名挤出 90 字符上限。
     if b in [p.strip() for p in a.split(",")]:
@@ -366,12 +443,281 @@ def _join_headings(a: str, b: str) -> str:
     return merged if len(merged) <= 90 else merged[:87] + "..."
 
 
+def _split_top_level(s: str) -> list[str]:
+    """按花括号外的 `, ` 拆开合并后的标题。"""
+    parts, depth, cur = [], 0, ""
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+        if depth == 0 and s.startswith(", ", i):
+            parts.append(cur)
+            cur, i = "", i + 2
+            continue
+        cur += c
+        i += 1
+    parts.append(cur)
+    return parts
+
+
+def _join_rust_headings(a: str, b: str) -> str:
+    """Rust 的合并标题：同一个父级（类型、模块、trait）的成员写成 `父::{甲, 乙}`。"""
+    if a.endswith("..."):
+        return a
+    groups = _split_top_level(a)
+    if b in groups:
+        return a
+    parent_b, leaf_b = b.rsplit("::", 1) if "::" in b else (b, "")
+    last = groups[-1]
+    m = re.fullmatch(r"(.+)::\{(.*)\}", last)
+    if m:
+        parent, leaves = m.group(1), m.group(2).split(", ")
+    elif "::" in last:
+        parent, leaf = last.rsplit("::", 1)
+        leaves = [leaf]
+    else:
+        parent, leaves = last, []
+    if parent == parent_b and leaf_b:
+        if leaf_b not in leaves:
+            leaves.append(leaf_b)
+        groups[-1] = f"{parent}::{{{', '.join(leaves)}}}"
+        merged = ", ".join(groups)
+    elif parent == b:
+        return a
+    else:
+        merged = f"{a}, {b}"
+    return merged if len(merged) <= 90 else merged[:87] + "..."
+
+
+# ---------- Rust ----------
+
+# 成块的条目；impl、trait、mod 的 declaration_list 往下走，各成员另成块
+_RUST_ITEM_NODES = {
+    "function_item", "function_signature_item", "impl_item", "struct_item", "enum_item",
+    "union_item", "trait_item", "mod_item", "macro_definition", "const_item",
+    "static_item", "type_item", "macro_invocation",
+}
+_RUST_CONTAINER_ITEMS = {"impl_item", "trait_item", "mod_item"}
+_RUST_DECORATION_NODES = {"attribute_item", "line_comment", "block_comment"}
+
+
+class _RustItemLayerError(Exception):
+    """条目那一层出现了错误节点：边界不可信。"""
+
+
+def _rust_type_name(src: bytes, node) -> str:
+    if node is None:
+        return "?"
+    while node.type in ("generic_type", "reference_type") and node.child_by_field_name("type") is not None:
+        node = node.child_by_field_name("type")
+    if node.type == "scoped_type_identifier" and node.child_by_field_name("name") is not None:
+        node = node.child_by_field_name("name")  # `fmt::Formatter` 取 `Formatter`：`::` 只留给父级
+    return " ".join(src[node.start_byte : node.end_byte].decode("utf-8", "replace").split())
+
+
+def _last_row(node) -> int:
+    row, column = node.end_point
+    return row - 1 if column == 0 and row > node.start_point[0] else row
+
+
+def rust_marks(tree, src: bytes) -> list[tuple[int, str]] | None:
+    """Rust 语法树上的 (起始行, 符号名)。
+
+    方法写成 `<类型>::<方法>`（`impl <trait> for <类型>` 同样取类型），模块里的条目带模块路径；
+    起始行往上吃进紧挨着的 `#[…]` 属性与注释（`//!`、`/*!` 是外层的说明，不吃）。
+    条目那一层有错误节点时返回 None，调用方退回正则。
+    """
+    lines = _lines(src.decode("utf-8", "replace"))
+    marks: list[tuple[int, str]] = []
+
+    def text_of(node) -> str:
+        return src[node.start_byte : node.end_byte].decode("utf-8", "replace")
+
+    def name_of(node) -> str:
+        if node.type == "impl_item":
+            return _rust_type_name(src, node.child_by_field_name("type"))
+        if node.type == "macro_invocation":
+            macro = node.child_by_field_name("macro")
+            return f"{text_of(macro).rsplit('::', 1)[-1] if macro is not None else '?'}!"
+        name = node.child_by_field_name("name")
+        text = text_of(name) if name is not None else "?"
+        return f"{text}!" if node.type == "macro_definition" else text
+
+    def start_row(node) -> int:
+        row = node.start_point[0]
+        before = node.prev_sibling
+        while before is not None and before.type in _RUST_DECORATION_NODES:
+            if _last_row(before) < row - 1:
+                break  # 中间隔着空行
+            if before.type != "attribute_item" and text_of(before).startswith(("//!", "/*!")):
+                break
+            earlier = before.prev_sibling
+            if earlier is not None and _last_row(earlier) >= before.start_point[0]:
+                break  # 上一条目行尾的注释
+            row = before.start_point[0]
+            before = earlier
+        return row
+
+    def walk(container, prefix: str) -> None:
+        for child in container.named_children:
+            if child.type == "ERROR":
+                raise _RustItemLayerError(child.start_point)
+            if child.type not in _RUST_ITEM_NODES:
+                continue
+            name = name_of(child)
+            full = f"{prefix}::{name}" if prefix else name
+            marks.append((start_row(child) + 1, full))
+            if child.type in _RUST_CONTAINER_ITEMS:
+                body = child.child_by_field_name("body")
+                if body is not None:
+                    walk(body, full)
+            elif child.type == "macro_invocation":
+                # 宏体（verus! { … } 这类）不在语法树里，按行用正则认里面的条目
+                first, last = child.start_point[0], _last_row(child)
+                if last - first >= 2:
+                    marks.extend(_rust_regex_marks(lines[first + 1 : last], first + 2, prefix))
+
+    try:
+        walk(tree.root_node, "")
+    except _RustItemLayerError as exc:
+        _LOG.info("Rust 语法树在条目那一层有错误节点 %s，退回正则切块", exc)
+        return None
+    return sorted(set(marks)) or None
+
+
+_RUST_ITEM_LINE = re.compile(
+    r"^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?"
+    r"(?:(?:default|const|async|unsafe|extern(?:\s+\"[^\"]*\")?|spec|proof|exec|open|closed|broadcast)\s+)*"
+    r"(?:(?P<kind>fn|struct|enum|union|trait|mod|type|const|static)\s+(?:mut\s+)?(?P<name>r#\w+|\w+)"
+    r"|(?P<impl>impl)\b(?P<impl_rest>.*)"
+    r"|macro_rules!\s*(?P<macro>\w+))"
+)
+# 往上吃进的行：属性与注释，`//!`、`/*!` 除外
+_RUST_DECORATION_LINE = re.compile(r"^\s*(?://(?!!)|/\*(?!!)|\*|#\[)")
+
+
+def _indent_width(line: str) -> int:
+    width = 0
+    for c in line:
+        if c == " ":
+            width += 1
+        elif c == "\t":
+            width += 4
+        else:
+            break
+    return width
+
+
+def _strip_leading_generics(s: str) -> str:
+    s = s.lstrip()
+    if not s.startswith("<"):
+        return s
+    depth = 0
+    for i, c in enumerate(s):
+        depth += (c == "<") - (c == ">")
+        if depth == 0:
+            return s[i + 1 :]
+    return ""
+
+
+def _rust_impl_type(header: str) -> str:
+    rest = _strip_leading_generics(header)
+    rest = re.split(r"\bwhere\b|\{", rest, 1)[0]
+    if re.search(r"\sfor\s", rest):
+        rest = re.split(r"\sfor\s", rest)[-1]
+    rest = rest.strip()
+    if rest[:1] in ("[", "("):  # 切片、数组、元组类型：取到配对的括号为止
+        depth = 0
+        for i, c in enumerate(rest):
+            depth += (c in "[(") - (c in "])")
+            if depth == 0:
+                return " ".join(rest[: i + 1].split())
+        return "?"
+    m = re.match(r"(&\s*(?:'\w+\s+)?(?:mut\s+)?)?([\w:]+)", rest)
+    return m.group(2).rsplit("::", 1)[-1] if m else "?"
+
+
+def _rust_regex_marks(lines: list[str], first_line: int, prefix: str = "") -> list[tuple[int, str]]:
+    """拿不到语法树时按行认 Rust 条目，起始行已吃进属性与注释。
+
+    靠缩进认成员：容器（impl、trait、mod）里比它深一层的条目带容器名，函数体里更深的不认。
+    """
+    marks: list[tuple[int, str]] = []
+    stack: list[tuple[int, str]] = []  # (缩进, 容器名)
+    base = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if not s or s.startswith(("//", "/*", "*")):
+            continue
+        indent = _indent_width(line)
+        if base is None:
+            base = indent
+        while stack and (
+            indent < stack[-1][0]
+            or (indent == stack[-1][0] and not s.startswith(("{", "where", "for ", "+", ">", ")")))
+        ):
+            stack.pop()
+        m = _RUST_ITEM_LINE.match(line)
+        if not m:
+            continue
+        if stack:
+            if indent > stack[-1][0] + 4:
+                continue
+        elif indent > base:
+            continue
+        if m.group("impl"):
+            header = " ".join(l.strip() for l in lines[i : i + 6])
+            name = _rust_impl_type(header[header.index("impl") + 4 :])
+            kind = "impl"
+        elif m.group("macro"):
+            name, kind = f"{m.group('macro')}!", "macro"
+        else:
+            name, kind = m.group("name"), m.group("kind")
+        path = [prefix] if prefix else []
+        full = "::".join(path + [n for _, n in stack] + [name])
+        start = i
+        while start > 0 and _RUST_DECORATION_LINE.match(lines[start - 1]):
+            start -= 1
+        marks.append((first_line + start, full))
+        if kind in ("impl", "trait", "mod") and not s.endswith(";"):
+            stack.append((indent, name))
+    return marks
+
+
+def chunk_rust_regex(text: str) -> list[Chunk]:
+    """Rust 拿不到语法树时的兜底：正则认条目，再照语法树那一路按符号切。"""
+    marks = _rust_regex_marks(_lines(text), 1)
+    if not marks:
+        return chunk_plain(text)
+    return _chunk_by_marks(text, marks, climb=False, keep_header=True)
+
+
+# ---------- WGSL ----------
+
+WGSL_SYMBOL = re.compile(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(fn|struct)\s+(\w+)")
+
+
+def wgsl_marks(text: str) -> list[tuple[int, str]]:
+    """WGSL 的 (`fn` 或 `struct` 所在行, 名字)。"""
+    return [(i, m.group(2)) for i, line in enumerate(_lines(text), 1) if (m := WGSL_SYMBOL.match(line))]
+
+
+def chunk_wgsl(text: str) -> list[Chunk]:
+    """WGSL 按 `fn`、`struct` 切，标题是名字；上方的 `@` 属性与注释跟着走。"""
+    marks = wgsl_marks(text)
+    if not marks:
+        return chunk_plain(text)
+    return _chunk_by_marks(text, marks)
+
+
 # ---------- 正则（兜底） ----------
 
 def chunk_code(text: str, top_re: re.Pattern, member_re: re.Pattern | None) -> list[Chunk]:
-    lines = text.splitlines()
+    lines = _lines(text)
     marks: list[tuple[int, str]] = []  # (行号, 符号名)
-    in_fence = False
     for i, line in enumerate(lines, 1):
         if line.lstrip().startswith(("//", "*", "/*")):
             continue
@@ -449,7 +795,7 @@ def chunk_sql(text: str) -> list[Chunk]:
     但注释写在语句上方。若按分号机械切，注释会被划给上一条语句，
     检索命中某条 ALTER 时读到的是上一条的说明 —— 比没有更糟。
     """
-    lines = text.splitlines()
+    lines = _lines(text)
     if not lines:
         return []
 
@@ -508,7 +854,7 @@ def chunk_yaml(text: str) -> list[Chunk]:
     和 markdown 的标题路径同一个思路。纯按字符切会把一个配置段拦腰截断，
     命中的块看不出自己属于哪个配置项。
     """
-    lines = text.splitlines()
+    lines = _lines(text)
     if not lines:
         return []
 
@@ -534,7 +880,7 @@ def chunk_yaml(text: str) -> list[Chunk]:
 
 def chunk_properties(text: str) -> list[Chunk]:
     """按键前缀分组（`spring.datasource.*` 一块），标题取公共前缀。"""
-    lines = text.splitlines()
+    lines = _lines(text)
     if not lines:
         return []
 
@@ -563,7 +909,7 @@ def chunk_properties(text: str) -> list[Chunk]:
 # ---------- 纯文本 ----------
 
 def chunk_plain(text: str) -> list[Chunk]:
-    return _merge_tiny(_split_oversized(text.splitlines(), 1, ""))
+    return _merge_tiny(_split_oversized(_lines(text), 1, ""))
 
 
 def _split_oversized_chunks(chunks: list[Chunk]) -> list[Chunk]:
@@ -573,18 +919,82 @@ def _split_oversized_chunks(chunks: list[Chunk]) -> list[Chunk]:
         if len(c.text) <= TARGET * 2:
             out.append(c)
             continue
-        out.extend(_split_oversized(c.text.splitlines(), c.line_start, c.heading))
+        out.extend(_split_oversized(_lines(c.text), c.line_start, c.heading))
     return out
 
 
 # ---------- 公共 ----------
 
 # 超长单行的断点，按优先级：句末 > 分句 > 列表箭头 > 顿号
-_BREAKS = ("。", "！", "？", ". ", "；", ";", "\t", " → ", "→", "）", ")", "、", "，", ", ")
+_BREAKS = (
+    "。", "！", "？", "」", "』", "…", ". ", "；", ";", "：", "\t", " → ", "→", "）", ")", "、", "，", ", ",
+)
+
+
+def _is_extending(c: str) -> bool:
+    """这个字符要粘在前一个字符上（组合字符、异体字选择符、连接符、键帽、肤色、标签字符、谚文中后声）。"""
+    o = ord(c)
+    return (
+        unicodedata.category(c) in ("Mn", "Me", "Mc")
+        or 0xFE00 <= o <= 0xFE0F
+        or o in (0x200C, 0x200D, 0x20E3)
+        or 0x1F3FB <= o <= 0x1F3FF
+        or 0xE0020 <= o <= 0xE007F
+        or 0xE0100 <= o <= 0xE01EF
+        or 0x1160 <= o <= 0x11FF
+        or 0xD7B0 <= o <= 0xD7FF
+    )
+
+
+def _is_regional_indicator(c: str) -> bool:
+    return 0x1F1E6 <= ord(c) <= 0x1F1FF
+
+
+def _is_grapheme_boundary(s: str, i: int) -> bool:
+    """`s[:i]` 与 `s[i:]` 之间能不能切：不切开字素、代理对与 `\\r\\n`。"""
+    if i <= 0 or i >= len(s):
+        return True
+    before, after = s[i - 1], s[i]
+    if before == "\r" and after == "\n":
+        return False
+    if "\ud800" <= before <= "\udbff" and "\udc00" <= after <= "\udfff":
+        return False
+    if _is_extending(after) or before == "\u200d":
+        return False
+    if _is_regional_indicator(before) and _is_regional_indicator(after):
+        run = 0
+        j = i - 1
+        while j >= 0 and _is_regional_indicator(s[j]):
+            run += 1
+            j -= 1
+        return run % 2 == 0  # 国旗是两个区域指示符一对
+    return True
+
+
+def _grapheme_cut(s: str, cut: int) -> int:
+    """把切点退到最近的字素边界；退到头还不行就往后找。"""
+    i = cut
+    while i > 0 and not _is_grapheme_boundary(s, i):
+        i -= 1
+    if i > 0:
+        return i
+    i = cut
+    while i < len(s) and not _is_grapheme_boundary(s, i):
+        i += 1
+    return i
+
+
+def hard_cut(s: str, limit: int) -> int:
+    """找不到断点时的切点：先退到 `limit // 3` 之后最近的标点或空白之后，再退到字素边界。"""
+    for i in range(limit, limit // 3, -1):
+        c = s[i - 1]
+        if c.isspace() or unicodedata.category(c).startswith("P"):
+            return _grapheme_cut(s, i)
+    return _grapheme_cut(s, limit)
 
 
 def _break_line(line: str, limit: int) -> list[str]:
-    """把超过 limit 的单行按句读切开。
+    """把超过 limit 的单行按句读切开，各段直接拼回去等于原行。
 
     文档里可能出现上万字符的单行（比如几十条记录写在一个列表项里）。
     只按行切的话这种行会整块超限，而 BGE 在 512 token 处截断 —— 后面的内容
@@ -600,15 +1010,22 @@ def _break_line(line: str, limit: int) -> list[str]:
         for sep in _BREAKS:
             pos = window.rfind(sep)
             if pos > limit // 3:  # 断点太靠前就换下一个分隔符，避免切出碎片
-                cut = pos + len(sep)
+                cut = _grapheme_cut(rest, pos + len(sep))
                 break
         if cut <= 0:
-            cut = limit  # 找不到任何断点只能硬切
+            cut = hard_cut(rest, limit)
         out.append(rest[:cut])
         rest = rest[cut:]
-    if rest.strip():
+    if rest:
         out.append(rest)
     return out
+
+
+def _joint(previous: Chunk, c: Chunk) -> str:
+    """把 c 接到上一块后面用的分隔：接着同一原行的段直接相接，中间隔着的空行照数补回。"""
+    if c.extra.get("continues_line"):
+        return ""
+    return "\n" * max(1, c.line_start - previous.line_end)
 
 
 def _split_oversized(lines: list[str], start_line: int, heading: str) -> list[Chunk]:
@@ -621,7 +1038,7 @@ def _split_oversized(lines: list[str], start_line: int, heading: str) -> list[Ch
             for piece in _break_line(l, TARGET):
                 expanded.append(piece)
                 line_map.append(offset)
-        return _accumulate(expanded, line_map, start_line, heading, len(lines))
+        return _accumulate(expanded, line_map, start_line, heading)
 
     joined = "\n".join(lines)
     if len(joined) <= TARGET:
@@ -635,11 +1052,10 @@ def _split_oversized(lines: list[str], start_line: int, heading: str) -> list[Ch
     buf: list[str] = []
     buf_start = start_line
     size = 0
-    in_fence = False
+    fence = _FenceTracker()
     for offset, line in enumerate(lines):
         lineno = start_line + offset
-        if CODE_FENCE.match(line):
-            in_fence = not in_fence
+        in_fence = fence.feed(line)
         # 不在代码围栏中间断开：切开的半截代码块既难读也影响匹配
         if size + len(line) > TARGET and buf and not in_fence:
             out.append(Chunk("\n".join(buf), buf_start, lineno - 1, heading))
@@ -651,31 +1067,40 @@ def _split_oversized(lines: list[str], start_line: int, heading: str) -> list[Ch
     return out
 
 
-def _accumulate(
-    pieces: list[str], line_map: list[int], start_line: int, heading: str, n_lines: int
-) -> list[Chunk]:
-    """按目标大小累积片段成块，行号取自 line_map（多个片段可能同属一行）。"""
+def _accumulate(pieces: list[str], line_map: list[int], start_line: int, heading: str) -> list[Chunk]:
+    """按目标大小累积片段成块。
+
+    同一原行切出的段照原文直接相接，跨行才接 `\\n`；块的行号取首段与末段所在的原行，
+    块末尾的空行不算进这一块。
+    """
     out: list[Chunk] = []
-    buf: list[str] = []
-    buf_start_off = line_map[0] if line_map else 0
+    buf: list[int] = []  # 这一块里的片段下标
     size = 0
+    previous_last_line = -1  # 上一块末段所在的原行（相对偏移）
+
+    def emit() -> None:
+        nonlocal previous_last_line
+        kept = list(buf)
+        while kept and not pieces[kept[-1]].strip():
+            kept.pop()
+        if not kept:
+            return
+        text = pieces[kept[0]]
+        for before, after in zip(kept, kept[1:]):
+            text += ("" if line_map[after] == line_map[before] else "\n") + pieces[after]
+        chunk = Chunk(text, start_line + line_map[kept[0]], start_line + line_map[kept[-1]], heading)
+        if line_map[kept[0]] == previous_last_line:
+            chunk.extra["continues_line"] = True
+        previous_last_line = line_map[kept[-1]]
+        out.append(chunk)
+
     for i, piece in enumerate(pieces):
         if size + len(piece) > TARGET and buf:
-            out.append(
-                Chunk(
-                    "\n".join(buf),
-                    start_line + buf_start_off,
-                    start_line + line_map[i - 1],
-                    heading,
-                )
-            )
-            buf, size, buf_start_off = [], 0, line_map[i]
-        buf.append(piece)
+            emit()
+            buf, size = [], 0
+        buf.append(i)
         size += len(piece) + 1
-    if any(p.strip() for p in buf):
-        out.append(
-            Chunk("\n".join(buf), start_line + buf_start_off, start_line + n_lines - 1, heading)
-        )
+    emit()
     return out
 
 
@@ -694,7 +1119,7 @@ def _merge_tiny(chunks: list[Chunk]) -> list[Chunk]:
             and len(out[-1].text) + len(c.text) <= TARGET * 1.5
         ):
             prev = out[-1]
-            prev.text += "\n" + c.text
+            prev.text += _joint(prev, c) + c.text
             prev.line_end = c.line_end
             continue
         out.append(c)

@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import argparse
 import os
-from typing import Annotated, Any
+from typing import Annotated, Any, Callable, TypeVar
 
+import anyio
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
@@ -24,6 +25,8 @@ from .embedder import get_embedder
 from .reranker import is_available as rerank_available
 from .store import get_store
 from .writequeue import get_write_queue
+
+T = TypeVar("T")
 
 mcp = FastMCP(
     "bge-m3",
@@ -37,6 +40,16 @@ mcp = FastMCP(
     host=os.getenv("BGE_MCP_HOST", config.HOST),
     port=int(os.getenv("BGE_MCP_PORT", "11556")),
 )
+
+
+async def _off_loop(fn: Callable[[], T]) -> T:
+    """在线程里跑 fn，不占事件循环。
+
+    MCP SDK 对同步工具是直接在事件循环上调用的：一个工具跑多久，
+    同进程的 REST（含 /health）与别的 MCP 调用就全部停多久。
+    所以工具都写成 async，实际工作（模型、SQLite、等写入队列）一律放进线程。
+    """
+    return await anyio.to_thread.run_sync(fn)
 
 
 def _check(texts: list[str]) -> None:
@@ -53,16 +66,16 @@ def _check(texts: list[str]) -> None:
 
 
 @mcp.tool()
-def list_collections() -> list[dict]:
+async def list_collections() -> list[dict]:
     """列出所有项目集合及其文档数、分块数、最后更新时间。
 
     不知道该查哪个 collection 时，先调这个。
     """
-    return get_store().collections()
+    return await _off_loop(lambda: get_store().collections())
 
 
 @mcp.tool()
-def index_documents(
+async def index_documents(
     collection: Annotated[str, Field(description="项目名，如 my-project")],
     documents: Annotated[
         list[dict],
@@ -80,14 +93,16 @@ def index_documents(
     # 必须和 REST 走同一条写入队列 —— MCP 与 REST 是同一个进程里的两个入口，
     # 少走一个就等于给写竞态留了后门（agent 通过 MCP 写、脚本通过 REST 写，
     # 两者会同时改同一个 collection）。
-    return get_write_queue().submit(
-        lambda: indexer.upsert(collection, documents, chunk=chunk),
-        label=f"mcp index {collection} ({len(documents)} docs)",
+    return await _off_loop(
+        lambda: get_write_queue().submit(
+            lambda: indexer.upsert(collection, documents, chunk=chunk),
+            label=f"mcp index {collection} ({len(documents)} docs)",
+        )
     )
 
 
 @mcp.tool()
-def search(
+async def search(
     collection: Annotated[str, Field(description="要检索的项目名")],
     query: Annotated[str, Field(description="自然语言查询，中日英均可")],
     top_k: Annotated[int, Field(description="返回条数", ge=1, le=50)] = 10,
@@ -113,14 +128,16 @@ def search(
     ] = False,
 ) -> dict:
     """语义检索。返回命中片段、doc_id 和分数。"""
-    return indexer.search(
-        collection, query, top_k=top_k, doc_id_prefix=doc_id_prefix,
-        where=where, hybrid=hybrid, rerank=rerank,
+    return await _off_loop(
+        lambda: indexer.search(
+            collection, query, top_k=top_k, doc_id_prefix=doc_id_prefix,
+            where=where, hybrid=hybrid, rerank=rerank,
+        )
     )
 
 
 @mcp.tool()
-def get_document(
+async def get_document(
     collection: Annotated[str, Field(description="项目名")],
     doc_id: Annotated[str, Field(description="文档 ID")],
 ) -> list[dict]:
@@ -128,29 +145,37 @@ def get_document(
 
     search 命中某个片段后想看上下文时用这个。
     """
-    return get_store().get(collection, doc_id)
+    return await _off_loop(lambda: get_store().get(collection, doc_id))
 
 
 @mcp.tool()
-def delete_documents(
+async def delete_documents(
     collection: Annotated[str, Field(description="项目名")],
     doc_ids: Annotated[list[str] | None, Field(description="要删除的文档 ID 列表")] = None,
     doc_id_prefix: Annotated[
         str | None, Field(description="按前缀批量删除，与 doc_ids 二选一")
     ] = None,
+    all: Annotated[
+        bool, Field(description="删整个 collection 时必须显式给 true，且不能与另两个参数同给")
+    ] = False,
 ) -> dict:
-    """删除文档。两个参数都不给则清空整个 collection。"""
-    n = get_write_queue().submit(
-        lambda: get_store().delete(
-            collection, doc_ids=doc_ids, doc_id_prefix=doc_id_prefix
-        ),
-        label=f"mcp delete {collection}",
+    """删除文档：按 doc_ids 或 doc_id_prefix 删；删整个 collection 要显式 all=true。
+
+    两个参数都不给（或给空）且没有 all=true 时报错，不删任何东西。
+    """
+    n = await _off_loop(
+        lambda: get_write_queue().submit(
+            lambda: get_store().delete(
+                collection, doc_ids=doc_ids, doc_id_prefix=doc_id_prefix, delete_all=all
+            ),
+            label=f"mcp delete {collection}",
+        )
     )
     return {"collection": collection, "deleted_chunks": n}
 
 
 @mcp.tool()
-def embed_texts(
+async def embed_texts(
     texts: Annotated[list[str], Field(description="待编码文本")],
 ) -> dict:
     """直接拿 1024 维向量（已 L2 归一化，点积即余弦相似度），不入库。
@@ -158,13 +183,21 @@ def embed_texts(
     需要自己算相似度或写进别的向量库时用。
     """
     _check(texts)
-    emb = get_embedder()
-    return {"dim": emb.dim, "vectors": emb.encode(texts)["dense"]}
+
+    def run() -> dict:
+        emb = get_embedder()
+        return {"dim": emb.dim, "vectors": emb.encode(texts)["dense"]}
+
+    return await _off_loop(run)
 
 
 @mcp.tool()
-def store_status() -> dict:
+async def store_status() -> dict:
     """向量库状态：数据目录、占用大小、各 collection 统计、模型运行设备。"""
+    return await _off_loop(_store_status)
+
+
+def _store_status() -> dict:
     emb = get_embedder()
     st = get_store().stats()
     st["model"] = {
@@ -187,21 +220,42 @@ def store_status() -> dict:
     return st
 
 
+def http_app():
+    """单独起的 MCP HTTP 服务：外面包一层与 REST 主服务同一份的 X-API-Key 鉴权。
+
+    不用 mcp.run(transport="streamable-http")：那条路径直接把 MCP 应用交给 uvicorn，
+    中间没有鉴权，监听全部网卡时谁都能读写删。
+    """
+    from .auth import RequireApiKey
+
+    return RequireApiKey(mcp.streamable_http_app())
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--http", action="store_true", help="用 streamable-http 暴露给局域网")
     args = ap.parse_args()
-    if args.http:
-        # 独立的 HTTP 模式没有鉴权层，对外监听必须显式确认
-        if not (config.is_loopback(mcp.settings.host) or config.ALLOW_NO_AUTH):
-            raise SystemExit(
-                "独立 --http 模式不校验 API Key。对外提供请改用 python -m src.server，"
-                "或设 BGE_ALLOW_NO_AUTH=1"
-            )
-        from . import setup_logging
+    if not args.http:
+        mcp.run(transport="stdio")
+        return
+    # 对外监听又没有任何 key 时，必须显式确认
+    if not (config.is_loopback(mcp.settings.host) or config.API_KEY or config.ALLOW_NO_AUTH):
+        raise SystemExit(
+            f"拒绝启动：监听 {mcp.settings.host} 但没有 API key。"
+            "请设置 BGE_API_KEY 或 .api-key；确实不需要鉴权则设 BGE_ALLOW_NO_AUTH=1"
+        )
+    from . import setup_logging
 
-        setup_logging("mcp")  # stdio 模式绝不能碰 stdout，只有 http 模式才接管
-    mcp.run(transport="streamable-http" if args.http else "stdio")
+    setup_logging("mcp")  # stdio 模式绝不能碰 stdout，只有 http 模式才接管
+    import uvicorn
+
+    # 与 FastMCP.run_streamable_http_async 同样的 host、port、日志级别，只是应用外面多了鉴权
+    uvicorn.run(
+        http_app(),
+        host=mcp.settings.host,
+        port=mcp.settings.port,
+        log_level=mcp.settings.log_level.lower(),
+    )
 
 
 if __name__ == "__main__":

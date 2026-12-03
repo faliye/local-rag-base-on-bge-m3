@@ -21,6 +21,21 @@ BATCH_SIZE = int(os.getenv("BGE_BATCH_SIZE", "8"))
 # 但 reranker 常驻后基线涨到 1.70GB，只剩 100MB 余量，必须把预算减半。
 TOKEN_BUDGET = int(os.getenv("BGE_TOKEN_BUDGET", "8192"))
 
+# CPU 线程数上限：BLAS（numpy 的 OpenBLAS、torch 的 MKL/OpenMP）与 torch 的 intra-op 线程。
+# BLAS 按线程各留一块整提交的缓冲，8 线程时推约 0.5GB 提交（内存排查）；
+# 检索的 13459×1024 点积在服务主机上 1/2/8 线程分别 3.4/2.8/2.8ms（量的），2 线程就够。
+# 0 表示不限。单个库自己的环境变量（OMP_NUM_THREADS 等）已设的，以它为准。
+CPU_THREADS = int(os.getenv("BGE_CPU_THREADS", "2"))
+CPU_THREAD_ENV_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+
+
+def limit_cpu_threads() -> None:
+    """把 CPU_THREADS 写进 BLAS 认的环境变量。要在 import numpy / torch 之前调才生效，
+    所以由包的 __init__ 调。"""
+    if CPU_THREADS > 0:
+        for var in CPU_THREAD_ENV_VARS:
+            os.environ.setdefault(var, str(CPU_THREADS))
+
 # 向量库：所有项目的数据都存在本项目 data/ 下，不写别处
 DATA_DIR = Path(os.getenv("BGE_DATA_DIR", ROOT / "data"))
 DIM = 1024  # bge-m3 dense 维度，固定
@@ -63,8 +78,23 @@ RACE_DELAY_MS = int(os.getenv("BGE_RACE_DELAY_MS", "0"))
 # 默认只监听本机。要给局域网用，显式设 BGE_HOST=0.0.0.0 并同时设 BGE_API_KEY
 HOST = os.getenv("BGE_HOST", "127.0.0.1")
 PORT = int(os.getenv("BGE_PORT", "11555"))
-# 局域网简易鉴权：设了就要求请求头 X-API-Key（REST 与 /mcp 都校验）
-API_KEY = os.getenv("BGE_API_KEY", "")
+# 局域网鉴权：设了就要求所有 HTTP 入口带请求头 X-API-Key。
+# 先取环境变量 BGE_API_KEY；没设就读仓根的私有文件 .api-key（.gitignore 里，不进仓）。
+# 计划任务直接起 pythonw、不经 start_server.ps1，读文件比依赖用户级环境变量确定。
+API_KEY_FILE = Path(os.getenv("BGE_API_KEY_FILE", ROOT / ".api-key"))
+
+
+def _read_api_key() -> str:
+    env = os.getenv("BGE_API_KEY", "")
+    if env:
+        return env
+    try:
+        return API_KEY_FILE.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
+
+
+API_KEY = _read_api_key()
 # 确实要在可信网络里不带鉴权对外监听时，设为 1
 ALLOW_NO_AUTH = os.getenv("BGE_ALLOW_NO_AUTH", "") == "1"
 

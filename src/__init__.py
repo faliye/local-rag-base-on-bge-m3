@@ -19,6 +19,11 @@ for _var, _sub in (
 
 (_CACHE).mkdir(parents=True, exist_ok=True)
 
+# BLAS 的线程数只在库加载时读环境变量一次，同样要赶在 import numpy / torch 之前
+from . import config as _config  # noqa: E402  config 只依赖 os、pathlib
+
+_config.limit_cpu_threads()
+
 
 def setup_logging(name: str | None = None) -> None:
     """pythonw.exe 没有控制台，sys.stdout/stderr 是 None —— 此时把输出接到文件。

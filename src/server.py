@@ -9,15 +9,16 @@ from contextlib import asynccontextmanager
 from typing import Literal
 
 import torch
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import config, indexer
+from .auth import RequireApiKey, api_key_ok  # noqa: F401  api_key_ok 留给旧调用方
 from .embedder import get_embedder
 from .mcp_server import mcp as mcp_app
 from .reranker import is_available as rerank_available
-from .store import _now, get_store
+from .store import InvalidRequest, _now, get_store
 from .writequeue import get_write_queue
 
 @asynccontextmanager
@@ -32,16 +33,6 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="BGE-M3 Embedding Service", version="1.0.0", lifespan=lifespan)
-
-
-@app.middleware("http")
-async def require_key_for_mcp(request: Request, call_next):
-    """/mcp 是挂载的子应用，路由上的 Depends(auth) 管不到它，在这里统一校验。"""
-    path = request.url.path
-    if config.API_KEY and (path == "/mcp" or path.startswith("/mcp/")):
-        if request.headers.get("x-api-key") != config.API_KEY:
-            return JSONResponse(status_code=401, content={"detail": "invalid api key"})
-    return await call_next(request)
 
 
 @app.middleware("http")
@@ -68,9 +59,13 @@ def check_texts(texts: list[str]) -> None:
             )
 
 
-def auth(x_api_key: str | None = Header(default=None)) -> None:
-    if config.API_KEY and x_api_key != config.API_KEY:
-        raise HTTPException(status_code=401, detail="invalid api key")
+# 鉴权中间件在 src/auth.py，单独起的 MCP HTTP 服务（src.mcp_server --http）也用它
+app.add_middleware(RequireApiKey)
+
+
+@app.exception_handler(InvalidRequest)
+async def invalid_request(_: Request, exc: InvalidRequest) -> JSONResponse:
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
 class EmbedRequest(BaseModel):
@@ -122,7 +117,7 @@ def health() -> dict:
     return info
 
 
-@app.post("/embed", response_model=EmbedResponse, dependencies=[Depends(auth)])
+@app.post("/embed", response_model=EmbedResponse)
 def embed(req: EmbedRequest) -> EmbedResponse:
     check_texts(req.texts)
     emb = get_embedder()
@@ -150,7 +145,7 @@ def embed(req: EmbedRequest) -> EmbedResponse:
     )
 
 
-@app.post("/v1/embeddings", dependencies=[Depends(auth)])
+@app.post("/v1/embeddings")
 def openai_embeddings(req: OpenAIEmbedRequest) -> dict:
     texts = [req.input] if isinstance(req.input, str) else req.input
     check_texts(texts)
@@ -195,7 +190,7 @@ class SearchRequest(BaseModel):
     )
 
 
-@app.post("/index", dependencies=[Depends(auth)])
+@app.post("/index")
 def index_documents(req: IndexRequest) -> dict:
     check_texts([d.text for d in req.documents])
     docs = [d.model_dump() for d in req.documents]
@@ -207,7 +202,7 @@ def index_documents(req: IndexRequest) -> dict:
     )
 
 
-@app.post("/search", dependencies=[Depends(auth)])
+@app.post("/search")
 def search(req: SearchRequest) -> dict:
     return indexer.search(
         req.collection, req.query, top_k=req.top_k,
@@ -237,7 +232,7 @@ class PruneRequest(BaseModel):
     )
 
 
-@app.post("/prune", dependencies=[Depends(auth)])
+@app.post("/prune")
 def prune(req: PruneRequest) -> dict:
     """删掉仓库里已不存在的文档。增量同步的第三种情况（新增/修改/删除）。"""
     # prune 也走写入队列：它同样是写操作，不走队列的话会插进别人
@@ -275,7 +270,7 @@ def prune(req: PruneRequest) -> dict:
     return out
 
 
-@app.get("/sync/token", dependencies=[Depends(auth)])
+@app.get("/sync/token")
 def sync_token() -> dict:
     """签发同步令牌：客户端**开始扫描仓库之前**取一次，收尾 prune 时原样送回。
 
@@ -299,18 +294,18 @@ def sync_token() -> dict:
     }
 
 
-@app.get("/collections/{collection}/doc_ids", dependencies=[Depends(auth)])
+@app.get("/collections/{collection}/doc_ids")
 def doc_ids(collection: str) -> list[str]:
     """列出 collection 里所有 doc_id —— 用于核对"期望的文件到底在不在索引里"。"""
     return get_store().doc_ids(collection)
 
 
-@app.get("/collections", dependencies=[Depends(auth)])
+@app.get("/collections")
 def collections() -> list[dict]:
     return get_store().collections()
 
 
-@app.get("/collections/{collection}/documents/{doc_id:path}", dependencies=[Depends(auth)])
+@app.get("/collections/{collection}/documents/{doc_id:path}")
 def get_document(collection: str, doc_id: str) -> list[dict]:
     docs = get_store().get(collection, doc_id)
     if not docs:
@@ -318,23 +313,26 @@ def get_document(collection: str, doc_id: str) -> list[dict]:
     return docs
 
 
-@app.delete("/collections/{collection}", dependencies=[Depends(auth)])
+@app.delete("/collections/{collection}")
 def delete_documents(
-    collection: str, doc_ids: str | None = None, doc_id_prefix: str | None = None
+    collection: str,
+    doc_ids: str | None = None,
+    doc_id_prefix: str | None = None,
+    delete_all: bool = Query(False, alias="all", description="删整个 collection 必须显式给 all=true"),
 ) -> dict:
     ids = doc_ids.split(",") if doc_ids else None
     # 删除同样是写操作，必须和 index/prune 排在同一条队列里，
     # 否则它会插进别人正在编码的 upsert 中间执行
     n = get_write_queue().submit(
         lambda: get_store().delete(
-            collection, doc_ids=ids, doc_id_prefix=doc_id_prefix
+            collection, doc_ids=ids, doc_id_prefix=doc_id_prefix, delete_all=delete_all
         ),
         label=f"delete {collection}",
     )
     return {"collection": collection, "deleted_chunks": n}
 
 
-@app.get("/stats", dependencies=[Depends(auth)])
+@app.get("/stats")
 def stats() -> dict:
     out = get_store().stats()
     # 写入队列的深度和最长等待：客户端"索引怎么半天不返回"时，
@@ -360,7 +358,7 @@ if __name__ == "__main__":
     if not (config.is_loopback(config.HOST) or config.API_KEY or config.ALLOW_NO_AUTH):
         print(
             f"[bge-m3] 拒绝启动：监听 {config.HOST} 会让网络上任何人都能检索和删除索引。"
-            "请设置 BGE_API_KEY；确实不需要鉴权则设 BGE_ALLOW_NO_AUTH=1"
+            "请设置 BGE_API_KEY 或 .api-key；确实不需要鉴权则设 BGE_ALLOW_NO_AUTH=1"
         )
         sys.exit(2)
     # 先占端口再加载模型。uvicorn 是先跑 lifespan（模型进显存）后绑端口的，

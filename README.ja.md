@@ -52,7 +52,7 @@ python scripts/index_project.py --url http://127.0.0.1:11555 \
   --collection my-project-docs --root /path/to/repo/docs --ext .md
 ```
 
-同期は冪等です。変更のない内容はハッシュでスキップし、変更分だけ再エンコードし、削除されたファイルはインデックスからも消します（`--no-prune` で無効化）。git リポジトリ内では `git ls-files` でファイルを選ぶため、`.gitignore` が反映されます。
+同期は冪等です。内容が変わっていないファイルはファイル単位のハッシュでスキップし、分割もトークン計算もしません。変更されたファイルは本文が変わったチャンクだけを再エンコードし、行番号・見出し・メタデータは更新します。削除されたファイルはインデックスからも消します（`--no-prune` で無効化）。git リポジトリ内では `git ls-files` でファイルを選ぶため、`.gitignore` が反映されます。
 
 認証情報を含みそうなファイルはスキップします。ただしパターンベースの安全網であり、**保証ではありません**。インデックスする内容はご自身で確認してください。
 
@@ -68,7 +68,7 @@ python scripts/index_project.py --url http://127.0.0.1:11555 \
 }
 ```
 
-サーバーに API キーを設定している場合は `"headers": { "X-API-Key": "your-key" }` を追加します。
+サーバーに API キーを設定している場合は `"headers": { "X-API-Key": "your-key" }` を追加します。本物のキーはコミットしないでください。Claude Code の `headersHelper` を使えば、非公開ファイルから読み込めます。
 
 MCP ツール：`list_collections`、`index_documents`、`search`、`get_document`、`delete_documents`、`embed_texts`、`store_status`。
 
@@ -82,9 +82,9 @@ $env:BGE_API_KEY = "十分に長いランダムな文字列"
 .\start_server.ps1
 ```
 
-キーなしでループバック以外のアドレスを指定すると、`BGE_ALLOW_NO_AUTH=1` を明示しない限り起動を拒否します。キーは REST のデータ系エンドポイントと `/mcp` で必須です（`/health` と `/docs` は対象外）。通信は平文の HTTP なので、信頼できるネットワーク内でのみ使い、インターネットには公開しないでください。
+キーは `BGE_API_KEY`、未設定ならリポジトリ直下の `.api-key`（`.gitignore` 済み）から読み込みます。キーを設定すると、**すべての HTTP エンドポイント**（REST、`/health`、`/docs`、`/mcp`、単独起動の `python -m src.mcp_server --http`）で `X-API-Key` が必須になります。キーなしでループバック以外のアドレスを指定すると、`BGE_ALLOW_NO_AUTH=1` を明示しない限り起動を拒否します。通信は平文の HTTP なので、信頼できるネットワーク内でのみ使い、インターネットには公開しないでください。
 
-タスクスケジューラで起動する場合は、これらをユーザー環境変数に設定してください。Windows ではポートの許可も必要です（同一サブネットに限定）：
+タスクスケジューラは `start_server.ps1` を経由しないため、キーは `.api-key` で渡し、`BGE_HOST` はユーザー環境変数に設定してください。なお `install_autostart.ps1` の起動確認はキーなしで `/health` を呼ぶため、キーを設定していると失敗と表示されます。Windows ではポートの許可も必要です（同一サブネットに限定）：
 
 ```powershell
 New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
@@ -107,7 +107,8 @@ New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
 
 | 種類 | 方法 | フォールバック |
 |---|---|---|
-| Java / TS / TSX / JS / shell | tree-sitter AST | 正規表現 |
+| Java / TS / TSX / JS / shell / Rust | tree-sitter AST | 正規表現 |
+| WGSL | トップレベル宣言 | |
 | Python | 標準ライブラリ `ast` | tree-sitter、次に正規表現 |
 | Markdown | 見出し階層 | |
 | SQL / YAML / properties | 構造の境界 | |
@@ -126,7 +127,7 @@ New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
 | GET | `/collections` | コレクション一覧 |
 | GET | `/collections/{c}/doc_ids` | ドキュメント ID 一覧 |
 | GET | `/collections/{c}/documents/{doc_id}` | 全文の取得 |
-| DELETE | `/collections/{c}` | 削除 |
+| DELETE | `/collections/{c}` | `doc_ids` か `doc_id_prefix` で削除。コレクション全体は `all=true` が必要 |
 | POST | `/embed`、`/v1/embeddings` | ベクトルのみ取得 |
 | GET | `/health`、`/stats`、`/docs` | 状態と Swagger |
 
@@ -134,7 +135,8 @@ New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
 
 - fp32 の重み（2.3GB）は載らないため fp16 が必須です。fp32 とのコサイン類似度の差は 0.001 以内でした。
 - **プロセスは 1 つだけ**にします。モデルを 2 つ読み込むと WDDM 環境ではシステムメモリにあふれ、メモリ不足エラーは出ずに数倍遅くなります。
-- 推論と書き込みは直列化しているので、同時リクエストは待ち行列に入ります。
+- 推論と書き込みは直列化しているので、同時リクエストは待ち行列に入ります。検索クエリはインデックス処理より優先されます。
+- コミットメモリを抑えるため、CPU スレッド数を制限しています（`BGE_CPU_THREADS`）。
 - 検索はメモリ上のベクトルに対する総当たりの内積です。10 万件程度までは高速ですが、それ以上は ANN インデックスが必要です。
 
 ## 設定
@@ -142,7 +144,9 @@ New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
 | 環境変数 | 既定値 | 内容 |
 |---|---|---|
 | `BGE_HOST` / `BGE_PORT` | `127.0.0.1` / `11555` | 待ち受けアドレス |
-| `BGE_API_KEY` | 空 | 設定すると `X-API-Key` ヘッダーが必須 |
+| `BGE_API_KEY` | 空 | 設定すると `X-API-Key` ヘッダーが必須。未設定なら `.api-key` |
+| `BGE_API_KEY_FILE` | `.api-key` | そのファイルの場所 |
+| `BGE_CPU_THREADS` | `2` | BLAS と torch の CPU スレッド数。`0` で無制限 |
 | `BGE_ALLOW_NO_AUTH` | 空 | `1` でキーなしの外部公開を許可 |
 | `BGE_DEVICE` / `BGE_DTYPE` | `auto` / `fp16` | CPU では fp32 にフォールバック |
 | `BGE_MAX_LENGTH` | `512` | チャンクの最大トークン数 |
@@ -154,11 +158,12 @@ New-NetFirewallRule -DisplayName "BGE-M3" -Direction Inbound -Protocol TCP `
 ## テスト
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_chunking.py tests\test_config_chunking.py tests\test_secret_guard.py
+.\.venv\Scripts\python.exe -m pytest tests --ignore=tests\test_incremental.py
 
-# 以下はサーバーの起動が必要です。このリポジトリ自体をサンプルにします
+# 以下はキー未設定で起動中のサーバーが必要です。このリポジトリ自体をサンプルにします
 .\.venv\Scripts\python.exe scripts\index_project.py --url http://127.0.0.1:11555 --collection bge-m3-demo --root . --ext .py
 .\.venv\Scripts\python.exe tests\run_eval.py      # hit@1 / hit@3 / MRR
+$env:BGE_LIVE_TESTS = "1"; .\.venv\Scripts\python.exe -m pytest tests\test_response_shape.py
 ```
 
 [tests/eval_cases.json](tests/eval_cases.json) はご自身のプロジェクト向けの質問に差し替えてください。検索に影響する変更は、スコアを測ってから採用します。
